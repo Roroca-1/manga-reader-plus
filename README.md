@@ -55,6 +55,7 @@
 - **nhentai**（自动解析画廊全页与当前页定位）
 - **禁漫天堂（18comic / JMComic）**（内置 Canvas 自动还原分块混淆图）
 - **Zero 搬运网（zerobyw）**（适配 Discuz 漫画阅读页）
+- **Rawkuma**（适配新版 NatsuId 与旧版漫画章节页）
 
 ## 开源协议
 

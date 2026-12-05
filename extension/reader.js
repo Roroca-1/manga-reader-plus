@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网页漫画增强阅读器
 // @namespace    https://github.com/Roroca-1/manga-reader-plus
-// @version      1.3.4
+// @version      1.3.5
 // @description  桌面级网页漫画增强阅读器：悬浮工具栏、单页/双页/条漫模式、左右翻页方向、画面适配与缩放、封面单显、跨页自动识别、页面总览与完整快捷键支持。
 // @author       Roroca-1
 // @license      MIT
@@ -40,6 +40,11 @@
 // @match        *://*.e-hentai.org/s/*
 // @match        *://exhentai.org/s/*
 // @match        *://*.exhentai.org/s/*
+// @match        *://rawkuma.net/*
+// @match        *://*.rawkuma.net/*
+// @match        *://rawkuma.com/*
+// @match        *://*.rawkuma.com/*
+// @include      /^https?:\/\/([^/]*\.)?rawkuma\.[^/]+\//i
 // @include      /^https?:\/\/([^/]*\.)?(mangacopy|copymanga|\d{4}copy)\.[^/]+\/comic\/[^/]+\/chapter\//i
 // @include      /^https?:\/\/([^/]*\.)?nhentai\.[^/]+\//i
 // @include      /^https?:\/\/([^/]*\.)?(18comic|jmcomic\d*|jm-comic\d*|jm18c[^.]*)\.[^/]+\/photo\/\d+/i
@@ -697,6 +702,189 @@
         };
       },
     },
+    {
+      id: 'rawkuma',
+      match: () => {
+        if (!/(?:^|\.)rawkuma\./i.test(location.hostname)) return false;
+        const [section, series, chapter, ...rest] = location.pathname.split('/').filter(Boolean);
+        if (!section || /^(?:library|page|search)$/i.test(section) || new URLSearchParams(location.search).has('s')) return false;
+        if (section.toLowerCase() === 'manga') {
+          return Boolean(series && !/^(?:page|pagination|genres?|tags?|author|artist|type|status)$/i.test(series) &&
+            chapter && !/^(?:page|pagination)$/i.test(chapter) && rest.length === 0);
+        }
+        return Boolean(
+          (!series && /-chapter-[\w.-]+$/i.test(section)) ||
+          document.querySelector('section[data-image-data] img, #readerarea img, .reading-content img, .wp-manga-chapter-img')
+        );
+      },
+      extract: () => {
+        const normalizeUrl = (value) => {
+          if (typeof value !== 'string' || !value.trim() || value.trim().startsWith('#')) return null;
+          try {
+            const url = new URL(value.trim(), location.href);
+            return /^https?:$/.test(url.protocol) ? url.href : null;
+          } catch {
+            return null;
+          }
+        };
+        const imageUrl = (value, generic = false) => {
+          const url = normalizeUrl(value);
+          if (!url) return null;
+          const { pathname, hostname } = new URL(url);
+          const filename = pathname.split('/').pop();
+          if (!filename || /^(?:blank|loading|placeholder|spacer)(?:[._-]|$)/i.test(filename)) return null;
+          if (generic && (
+            /(?:^|[_.-])(?:blank|loading|placeholder|logo|ads?|advert(?:isement)?|banner|promo|avatar|icons?|spacer)(?:[_.-]|$)/i.test(filename) ||
+            /^\/wp-content\/(?:themes|ads|banners)\/|^\/(?:ads|banners)\//i.test(pathname) ||
+            /(?:^|\.)gravatar\.com$/i.test(hostname)
+          )) return null;
+          return url;
+        };
+        const domImages = (selector, generic = false) => Array.from(document.querySelectorAll(selector), (img) => {
+          if (generic && img.closest('a')) return null;
+          return ['data-src', 'data-lazy-src', 'data-original', 'src']
+            .map((attr) => imageUrl(img.getAttribute(attr), generic)).find(Boolean);
+        }).filter(Boolean);
+
+        let reader;
+        for (const script of document.querySelectorAll('script:not([src])')) {
+          const call = /\bts_reader\s*\.\s*run\s*\(\s*(\{(?:[^"\\]|"(?:[^"\\]|\\[\s\S])*")*?\})\s*\)/.exec(script.textContent);
+          if (!call) continue;
+          try {
+            reader = JSON.parse(call[1]);
+            break;
+          } catch {
+            // Ignore malformed reader data.
+          }
+        }
+
+        let urls = domImages('section[data-image-data] img');
+        if (!urls.length && Array.isArray(reader?.sources)) {
+          for (const source of reader.sources) {
+            if (!Array.isArray(source?.images)) continue;
+            urls = source.images.map((value) => imageUrl(value)).filter(Boolean);
+            if (urls.length) break;
+          }
+        }
+        if (!urls.length) urls = domImages('#readerarea img, .reading-content img, .wp-manga-chapter-img', true);
+
+        const navigationUrl = (value) => {
+          const href = normalizeUrl(value);
+          if (!href) return null;
+          const url = new URL(href);
+          url.hash = '';
+          const current = new URL(location.href);
+          current.hash = '';
+          return url.href === current.href ? null : href;
+        };
+        const anchorUrl = (anchor) => {
+          if (!anchor || anchor.matches('.pointer-events-none, .disabled, [disabled], [aria-disabled="true" i]')) return null;
+          return navigationUrl(anchor.getAttribute('href'));
+        };
+        const firstLink = (selector, resolve = anchorUrl) => {
+          for (const anchor of document.querySelectorAll(selector)) {
+            const href = resolve(anchor);
+            if (href) return href;
+          }
+          return null;
+        };
+        const chapterNavigation = (direction, chevron, text, fallback) => {
+          const labels = direction === 'prev'
+            ? ['Prev', 'Previous', 'Prev Chapter', 'Previous Chapter']
+            : ['Next', 'Next Chapter'];
+          const label = labels.map((value) => `a[aria-label="${value}" i]`).join(', ');
+          if (document.querySelector(label)) return firstLink(label);
+          const icon = `a:has([data-lucide="chevron-${chevron}"])`;
+          const navClass = direction === 'prev' ? 'previous' : 'next';
+          const button = `a.ch-${direction}-btn`;
+          return firstLink(icon) ||
+            firstLink(`${button}, a[rel~="${direction}"], .nav-${navClass} a`) ||
+            navigationUrl(fallback) ||
+            (document.querySelector(button) ? null :
+              firstLink('a', (anchor) => text.test(anchor.textContent.trim()) ? anchorUrl(anchor) : null));
+        };
+
+        const readSchema = (value) => {
+          if (Array.isArray(value)) return value.flatMap(readSchema);
+          if (!value || typeof value !== 'object') return [];
+          return [value, ...readSchema(value['@graph'])];
+        };
+        const schema = Array.from(document.querySelectorAll('script[type="application/ld+json"]')).flatMap((script) => {
+          try {
+            return readSchema(JSON.parse(script.textContent));
+          } catch {
+            return [];
+          }
+        });
+        const schemaType = (type) => schema.find((item) => [item['@type']].flat().includes(type));
+        const issue = schemaType('ComicStory') || schemaType('ComicIssue');
+        const breadcrumbs = schemaType('BreadcrumbList')?.itemListElement;
+        const breadcrumbAt = (position) => Array.isArray(breadcrumbs)
+          ? breadcrumbs.find((item, index) => Number(item?.position ?? index + 1) === position)
+          : null;
+        const seriesCrumb = breadcrumbAt(2);
+        const chapterCrumb = breadcrumbAt(3);
+        const seriesPath = /^\/manga\/(?!page(?:\/|$)|pagination(?:\/|$))[^/]+\/?$/i;
+        const derivedSeries = location.pathname.match(/^(\/manga\/[^/]+\/)[^/]+/i)?.[1];
+        const seriesAnchor = Array.from(document.querySelectorAll('a[href]')).find((anchor) => {
+          const href = anchorUrl(anchor);
+          if (!href) return false;
+          const url = new URL(href);
+          return /(?:^|\.)rawkuma\./i.test(url.hostname) && seriesPath.test(url.pathname) &&
+            (!derivedSeries || url.pathname.replace(/\/$/, '') === derivedSeries.slice(0, -1));
+        });
+        const homeButton = document.querySelector('button[aria-label="Home" i]');
+        const homeTarget = homeButton?.getAttribute('_')?.match(/\bgo to url\s+[`"']([^`"']+)[`"']/i)?.[1];
+        const tocHref = anchorUrl(seriesAnchor) ||
+          navigationUrl(issue?.isPartOf?.url) ||
+          navigationUrl(seriesCrumb?.item?.['@id'] || seriesCrumb?.item?.url || seriesCrumb?.item) ||
+          navigationUrl(homeTarget) || normalizeUrl(derivedSeries) || firstLink('.allc a') || '/';
+
+        const cleanTitle = (value) => String(value ?? '').replace(/\s*[-|–—]\s*Rawkuma\s*$/i, '').trim();
+        const splitTitle = (value) => {
+          const title = cleanTitle(value);
+          const chapterStart = title.search(/\b(?:Chapter|Episode)\s+\d|\bOne[- ]?shot\s*$/i);
+          if (chapterStart < 0) return [title, ''];
+          return [title.slice(0, chapterStart).replace(/[\s:|–—-]+$/, ''), title.slice(chapterStart)];
+        };
+        const [headingComic, headingChapter] = splitTitle(document.querySelector('h1')?.textContent);
+        const [entryComic, entryChapter] = splitTitle(document.querySelector('.entry-title')?.textContent);
+        const [pageComic, pageChapter] = splitTitle(document.title);
+        const seriesAnchorTitle = seriesAnchor && !seriesAnchor.querySelector('img, picture, svg, video, audio, time')
+          ? seriesAnchor.textContent.replace(/\s+/g, ' ').trim()
+          : '';
+        const comicTitle = cleanTitle(issue?.isPartOf?.name || seriesCrumb?.name || seriesCrumb?.item?.name ||
+          headingComic || entryComic || pageComic || seriesAnchorTitle);
+        const schemaChapterTitle = (value) => {
+          const title = cleanTitle(value);
+          if (title === comicTitle) return '';
+          if (comicTitle && title.startsWith(comicTitle)) {
+            const suffix = title.slice(comicTitle.length);
+            if (/^[\s:|–—-]/.test(suffix)) return suffix.replace(/^[\s:|–—-]+/, '');
+          }
+          return splitTitle(title)[1] || title;
+        };
+        const chapterTitle = [
+          schemaChapterTitle(chapterCrumb?.name || chapterCrumb?.item?.name),
+          schemaChapterTitle(issue?.name),
+          issue?.position != null ? `Chapter ${issue.position}` : '',
+          headingChapter, entryChapter, pageChapter,
+        ].map(cleanTitle).find((title) => title && title !== comicTitle) || '';
+
+        return {
+          urls: [...new Set(urls)],
+          meta: {
+            comicTitle,
+            chapterTitle,
+            chapterProgressText: '',
+            prevHref: chapterNavigation('prev', 'left', /^(?:prev(?:ious)?)(?: chapter)?$/i, reader?.prevUrl),
+            nextHref: chapterNavigation('next', 'right', /^next(?: chapter)?$/i, reader?.nextUrl),
+            tocHref,
+            chapterKey: `/rawkuma${location.pathname}`,
+          },
+        };
+      },
+    },
   ];
 
   function detectAdapter() {
@@ -873,8 +1061,8 @@
       margin: 0 auto;
     }
 
-    .cms-stage.mode-strip {
-      align-items: center;
+    #cms-root .cms-stage.mode-strip {
+      display: block;
       padding: 72px 0 116px;
     }
 
@@ -964,48 +1152,68 @@
     }
 
     /* Strip mode */
-    .cms-strip-list {
+    #cms-root .cms-stage.mode-strip .cms-strip-list {
       display: flex;
       flex-direction: column;
       align-items: center;
-      width: 100%;
+      margin: 0 auto;
       gap: var(--cms-strip-gap, 0px);
     }
 
-    .cms-strip-item {
+    #cms-root .cms-stage.mode-strip .cms-strip-item {
       display: flex;
       justify-content: center;
       width: 100%;
+      flex-shrink: 0;
       position: relative;
     }
 
-    .cms-stage.mode-strip.fit-screen .cms-page-img {
-      max-width: min(100vw, 960px);
-      width: auto;
+    #cms-root .cms-stage.mode-strip .cms-page-slot {
+      width: 100%;
+      flex-shrink: 0;
+    }
+
+    #cms-root .cms-stage.mode-strip .cms-page-img {
+      width: 100%;
       height: auto;
+      max-width: none !important;
+      max-height: none !important;
+      min-width: 0;
+      object-fit: initial;
+      flex-shrink: 0;
     }
 
-    .cms-stage.mode-strip.fit-width .cms-page-img {
-      width: 100vw;
-      max-width: none;
-      height: auto;
+    #cms-root .cms-stage.mode-strip .cms-page-state {
+      margin: 12px 0;
     }
 
-    .cms-stage.mode-strip.fit-height .cms-page-img {
-      height: 100dvh;
+    #cms-root .cms-stage.mode-strip.fit-screen .cms-strip-list {
+      width: min(100%, 960px);
+    }
+
+    #cms-root .cms-stage.mode-strip.fit-width .cms-strip-list {
+      width: 100%;
+    }
+
+    #cms-root .cms-stage.mode-strip.fit-height .cms-strip-list {
+      width: min(100%, 72dvh);
+    }
+
+    #cms-root .cms-stage.mode-strip.fit-custom .cms-strip-list {
+      width: min(calc(var(--cms-zoom, 100) * 1%), calc(var(--cms-zoom, 100) * 9.6px));
+    }
+
+    #cms-root .cms-stage.mode-strip.fit-original .cms-strip-list {
+      width: max-content;
+      min-width: 100%;
+    }
+
+    #cms-root .cms-stage.mode-strip.fit-original .cms-page-slot {
       width: auto;
-      max-width: 100vw;
     }
 
-    .cms-stage.mode-strip.fit-original .cms-page-img {
+    #cms-root .cms-stage.mode-strip.fit-original .cms-page-img {
       width: auto;
-      height: auto;
-      max-width: none;
-    }
-
-    .cms-stage.mode-strip.fit-custom .cms-page-img {
-      width: calc(var(--cms-zoom, 100) * 0.8vw);
-      max-width: none;
       height: auto;
     }
 
@@ -2577,9 +2785,126 @@
 
     // --- Stage Rendering ---
 
-    let stripObserver = null;
     let lazyLoadObserver = null;
+    let stripScrollRaf = 0;
     let stripRendered = false;
+
+    function findStripAnchorItem(focalY) {
+      const list = stage.querySelector('.cms-strip-list');
+      if (!list) return null;
+      const items = list.querySelectorAll('.cms-strip-item');
+      if (!items.length) return null;
+
+      let lo = 0;
+      let hi = items.length - 1;
+      let best = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const rect = items[mid].getBoundingClientRect();
+        if (rect.top <= focalY) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return items[best];
+    }
+
+    function captureStripAnchor() {
+      if (!stripRendered || settings.mode !== 'strip') return null;
+      const stageRect = stage.getBoundingClientRect();
+      const focalY = stageRect.top + stageRect.height / 2;
+      const item = findStripAnchorItem(focalY);
+      if (!item) return null;
+      const rect = item.getBoundingClientRect();
+      const anchor = {
+        item,
+        ratioX: stage.scrollWidth > stage.clientWidth + 1
+          ? (stage.scrollLeft + stage.clientWidth / 2) / stage.scrollWidth
+          : 0.5,
+      };
+      if (focalY < rect.top) {
+        anchor.mode = 'before';
+        anchor.offset = focalY - rect.top;
+      } else if (focalY > rect.bottom) {
+        anchor.mode = 'after';
+        anchor.offset = focalY - rect.bottom;
+      } else {
+        anchor.mode = 'inside';
+        anchor.ratioY = (focalY - rect.top) / Math.max(1, rect.height);
+      }
+      return anchor;
+    }
+
+    function restoreStripAnchor(anchor) {
+      if (!anchor || !anchor.item.isConnected) return;
+      const stageRect = stage.getBoundingClientRect();
+      const focalY = stageRect.top + stageRect.height / 2;
+      const rect = anchor.item.getBoundingClientRect();
+      let targetY;
+      if (anchor.mode === 'before') {
+        targetY = rect.top + anchor.offset;
+      } else if (anchor.mode === 'after') {
+        targetY = rect.bottom + anchor.offset;
+      } else {
+        targetY = rect.top + anchor.ratioY * rect.height;
+      }
+      stage.scrollTop += targetY - focalY;
+      if (stage.scrollWidth > stage.clientWidth + 1) {
+        stage.scrollLeft = Math.max(0, anchor.ratioX * stage.scrollWidth - stage.clientWidth / 2);
+      } else {
+        stage.scrollLeft = 0;
+      }
+    }
+
+    function scrollStripToPage(pageIdx) {
+      const el = stage.querySelector(`.cms-strip-item[data-page="${pageIdx}"]`);
+      if (!el) return;
+      if (pageIdx === 0) {
+        stage.scrollTop = 0;
+      } else {
+        const stageRect = stage.getBoundingClientRect();
+        const elRect = el.getBoundingClientRect();
+        stage.scrollTop = Math.max(0, stage.scrollTop + (elRect.top - stageRect.top));
+      }
+    }
+
+    function updateStripCurrentPage() {
+      if (settings.mode !== 'strip' || !stripRendered) return;
+      const stageRect = stage.getBoundingClientRect();
+      const focalY = stageRect.top + stageRect.height * 0.35;
+      const item = findStripAnchorItem(focalY);
+      if (!item) return;
+      const p = parseInt(item.dataset.page, 10);
+      if (!Number.isNaN(p) && p !== currentIndex) {
+        currentIndex = p;
+        saveProgress(meta.chapterKey, currentIndex);
+        updateHudCounters();
+      }
+    }
+
+    function getStripEffectiveZoom() {
+      if (settings.fit === 'custom') return settings.zoom;
+      const baseWidth = Math.min(stage.clientWidth || window.innerWidth, 960);
+      if (baseWidth <= 0) return settings.zoom;
+      let currentWidth = baseWidth;
+      if (settings.fit === 'original') {
+        const stageRect = stage.getBoundingClientRect();
+        const anchor = findStripAnchorItem(stageRect.top + stageRect.height / 2);
+        const img = anchor?.querySelector('.cms-page-img');
+        if (img && img.getBoundingClientRect().width > 0) {
+          currentWidth = img.getBoundingClientRect().width;
+        }
+      } else {
+        const list = stage.querySelector('.cms-strip-list');
+        if (list && list.getBoundingClientRect().width > 0) {
+          currentWidth = list.getBoundingClientRect().width;
+        }
+      }
+      const pct = Math.round(((currentWidth / baseWidth) * 100) / 5) * 5;
+      return clamp(pct, 50, 250);
+    }
 
     function createImageElement(idx, priority = false) {
       const slot = document.createElement('div');
@@ -2740,6 +3065,7 @@
 
     function renderStage(preserveStripScroll = false) {
       if (settings.mode === 'strip') {
+        const stripAnchor = preserveStripScroll && stripRendered ? captureStripAnchor() : null;
         applyStageClasses(false);
         if (!stripRendered) {
           stage.innerHTML = '';
@@ -2768,11 +3094,10 @@
           `;
           endCard.appendChild(endTitle);
           endCard.appendChild(endActions);
-          list.appendChild(endCard);
           stage.appendChild(list);
+          stage.appendChild(endCard);
           stripRendered = true;
 
-          if (stripObserver) stripObserver.disconnect();
           if (lazyLoadObserver) lazyLoadObserver.disconnect();
           if (typeof extracted.resolveUrl === 'function') {
             lazyLoadObserver = new IntersectionObserver(
@@ -2793,42 +3118,26 @@
               if (typeof slot._triggerLazyLoad === 'function') lazyLoadObserver.observe(slot);
             });
           }
-          stripObserver = new IntersectionObserver(
-            (entries) => {
-              let best = null;
-              for (const entry of entries) {
-                if (entry.isIntersecting) {
-                  if (!best || entry.intersectionRatio > best.intersectionRatio) {
-                    best = entry;
-                  }
-                }
-              }
-              if (best) {
-                const p = parseInt(best.target.dataset.page, 10);
-                if (!Number.isNaN(p) && p !== currentIndex) {
-                  currentIndex = p;
-                  saveProgress(meta.chapterKey, currentIndex);
-                  updateHudCounters();
-                }
-              }
-            },
-            { root: stage, threshold: [0.15, 0.5] }
-          );
-          list.querySelectorAll('.cms-strip-item').forEach((el) => stripObserver.observe(el));
 
           if (!preserveStripScroll) {
-            const target = list.querySelector(`.cms-strip-item[data-page="${currentIndex}"]`);
-            if (target) target.scrollIntoView({ behavior: 'instant', block: 'start' });
+            scrollStripToPage(currentIndex);
+            if (stage.scrollWidth > stage.clientWidth + 1) {
+              stage.scrollLeft = (stage.scrollWidth - stage.clientWidth) / 2;
+            } else {
+              stage.scrollLeft = 0;
+            }
           }
+        } else if (stripAnchor) {
+          restoreStripAnchor(stripAnchor);
         }
         updateHudCounters();
         return;
       }
 
       stripRendered = false;
-      if (stripObserver) {
-        stripObserver.disconnect();
-        stripObserver = null;
+      if (stripScrollRaf) {
+        cancelAnimationFrame(stripScrollRaf);
+        stripScrollRaf = 0;
       }
       if (lazyLoadObserver) {
         lazyLoadObserver.disconnect();
@@ -2925,8 +3234,7 @@
       const target = clamp(idx, 0, total - 1);
       currentIndex = target;
       if (settings.mode === 'strip') {
-        const el = stage.querySelector(`.cms-strip-item[data-page="${target}"]`);
-        if (el) el.scrollIntoView({ behavior: 'instant', block: 'start' });
+        scrollStripToPage(target);
         updateHudCounters([target]);
         saveProgress(meta.chapterKey, target);
       } else {
@@ -3038,6 +3346,13 @@
       renderStage(true);
     }
 
+    function zoomBy(delta) {
+      const base = settings.mode === 'strip' && settings.fit !== 'custom'
+        ? getStripEffectiveZoom()
+        : settings.zoom;
+      setZoom(base + delta);
+    }
+
     function toggleOriginalPage() {
       const isActive = document.body.classList.contains('cms-active');
       if (isActive) {
@@ -3108,14 +3423,27 @@
       }
     });
 
+    stage.addEventListener(
+      'scroll',
+      () => {
+        if (settings.mode !== 'strip' || !stripRendered || stripScrollRaf) return;
+        stripScrollRaf = requestAnimationFrame(() => {
+          stripScrollRaf = 0;
+          updateStripCurrentPage();
+        });
+      },
+      { passive: true }
+    );
+
     let wheelLock = 0;
     stage.addEventListener(
       'wheel',
       (e) => {
         if (e.ctrlKey) {
           e.preventDefault();
+          if (e.deltaY === 0) return;
           const delta = e.deltaY < 0 ? 10 : -10;
-          setZoom(settings.zoom + delta);
+          zoomBy(delta);
           showToast(`缩放 ${settings.zoom}%`);
           return;
         }
@@ -3232,8 +3560,8 @@
     });
 
     zoomRange.addEventListener('input', () => setZoom(Number(zoomRange.value)));
-    root.querySelector('#cms-zoom-dec').addEventListener('click', () => setZoom(settings.zoom - 10));
-    root.querySelector('#cms-zoom-inc').addEventListener('click', () => setZoom(settings.zoom + 10));
+    root.querySelector('#cms-zoom-dec').addEventListener('click', () => zoomBy(-10));
+    root.querySelector('#cms-zoom-inc').addEventListener('click', () => zoomBy(10));
     zoomVal.addEventListener('click', () => {
       settings.fit = 'screen';
       settings.zoom = 100;
@@ -3385,12 +3713,12 @@
           break;
         case '+':
         case '=':
-          setZoom(settings.zoom + 15);
+          zoomBy(15);
           showToast(`缩放 ${settings.zoom}%`);
           break;
         case '-':
         case '_':
-          setZoom(settings.zoom - 15);
+          zoomBy(-15);
           showToast(`缩放 ${settings.zoom}%`);
           break;
         case '0':
@@ -3415,9 +3743,9 @@
     activeRouteKey = routeKey;
     activeTeardown = () => {
       window.removeEventListener('keydown', onKeyDown, true);
-      if (stripObserver) {
-        stripObserver.disconnect();
-        stripObserver = null;
+      if (stripScrollRaf) {
+        cancelAnimationFrame(stripScrollRaf);
+        stripScrollRaf = 0;
       }
       if (lazyLoadObserver) {
         lazyLoadObserver.disconnect();
